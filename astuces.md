@@ -1,0 +1,1 @@
+En stockant Config.company_id en session, tu pourras modifier toutes tes requêtes de production ou de vente avec un simple ->where(['agency_id' => $this->request->getSession()->read('Config.agency_id')])
