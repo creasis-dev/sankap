@@ -32,7 +32,6 @@
             <div class="card-order">
                 <?= $this->Form->create($supplyOrder) ?>
 
-                <!-- SECTION 1 : EN-TÊTE -->
                 <div class="section-title">📄 Entête & Conditions</div>
                 <div class="grid-3">
                     <div class="input-box">
@@ -64,7 +63,6 @@
                     </div>
                 </div>
 
-                <!-- SECTION 2 : ARTICLES -->
                 <div class="section-title" style="margin-top: 20px; display: flex; justify-content: space-between; align-items: center;">
                     <span>📦 Nomenclature des Ingrédients</span>
                     <button type="button" id="add-item-btn" class="button button-outline" style="margin:0; padding: 4px 12px; font-size: 0.8rem;">➕ Ajouter un ingrédient</button>
@@ -82,26 +80,27 @@
                     <tbody id="items-tbody">
                         <?php foreach ($supplyOrder->supply_order_items as $key => $item): ?>
                             <tr class="item-row">
-                                <!-- ID masqué nécessaire pour la modification sans doublons dans CakePHP -->
                                 <?= $this->Form->control("supply_order_items.{$key}.id", ['type' => 'hidden']) ?>
+                                
+                                <?= $this->Form->control("supply_order_items.{$key}._delete", ['type' => 'hidden', 'value' => '0', 'class' => 'delete-flag']) ?>
+                                
                                 <td>
                                     <?= $this->Form->control("supply_order_items.{$key}.ingredient_id", [
-                                        'label' => false, 'type' => 'select', 'options' => $ingredients, 'required' => true
+                                        'label' => false, 'type' => 'select', 'options' => $ingredients, 'required' => true, 'class' => 'ingredient-select'
                                     ]) ?>
                                 </td>
                                 <td>
                                     <?= $this->Form->control("supply_order_items.{$key}.unit_price", [
-                                        'label' => false, 'type' => 'number', 'required' => true, 'min' => '1'
+                                        'label' => false, 'type' => 'number', 'required' => true, 'min' => '1', 'class' => 'price-input'
                                     ]) ?>
                                 </td>
                                 <td>
                                     <?= $this->Form->control("supply_order_items.{$key}.quantity_ordered", [
-                                        'label' => false, 'type' => 'number', 'required' => true, 'step' => '0.01', 'min' => '0.01'
+                                        'label' => false, 'type' => 'number', 'required' => true, 'step' => '0.01', 'min' => '0.01', 'class' => 'qty-input'
                                     ]) ?>
                                 </td>
                                 <td style="text-align: center;">
-                                    <!-- Permettre la suppression de la ligne si ce n'est pas la seule de la commande -->
-                                    <button type="button" class="btn-danger remove-item-btn" <?= count($supplyOrder->supply_order_items) === 1 ? 'style="visibility:hidden;"' : '' ?>>✕</button>
+                                    <button type="button" class="btn-danger remove-item-btn">✕</button>
                                 </td>
                             </tr>
                         <?php endforeach; ?>
@@ -113,9 +112,8 @@
                     <?= $this->Form->control('notes', ['label' => false, 'type' => 'textarea', 'rows' => 2]) ?>
                 </div>
 
-                <!-- ACTIONS BAR -->
                 <div style="display: flex; justify-content: flex-end; gap: 12px; margin-top: 25px; padding-top: 15px; border-top: 1px solid #e2e8f0;">
-                    <?= $this->Html->link('Annuler', ['action' => 'index'], ['class' => 'button button-outline', 'style' => 'margin:0;']) ?>
+                    <?= $this->Html->link('Annuler', ['action' => 'activeOrders'], ['class' => 'button button-outline', 'style' => 'margin:0;']) ?>
                     <?= $this->Form->button('💾 Mettre à jour la Commande', ['class' => 'button', 'style' => 'margin:0; background-color: #0f172a; border-color: #0f172a;']) ?>
                 </div>
 
@@ -131,31 +129,77 @@
         const tbody = document.getElementById('items-tbody');
         const addBtn = document.getElementById('add-item-btn');
         
-        // Initialise l'index de la ligne basé sur le nombre de lignes déjà chargées
+        // Initialise l'index global basé sur le nombre de lignes initiales
         let rowIndex = document.querySelectorAll('.item-row').length;
 
-        // Écouter les clics sur les boutons de suppression chargés initialement
-        document.querySelectorAll('.remove-item-btn').forEach(btn => {
+        // Fonction pour lier l'action de suppression sur une ligne
+        function bindRemoveEvent(row) {
+            const btn = row.querySelector('.remove-item-btn');
             btn.addEventListener('click', function () {
-                this.closest('.item-row').remove();
+                const deleteFlag = row.querySelector('.delete-flag');
+                
+                if (deleteFlag) {
+                    // Cas 1 : L'article existe en BDD, on lève le drapeau _delete à 1 et masque la ligne
+                    deleteFlag.value = '1';
+                    row.style.display = 'none';
+                    
+                    // On retire le paramètre 'required' des inputs masqués pour ne pas bloquer la soumission HTML5
+                    row.querySelectorAll('.ingredient-select, .price-input, .qty-input').forEach(input => {
+                        input.removeAttribute('required');
+                    });
+                } else {
+                    // Cas 2 : C'est une nouvelle ligne ajoutée à la main non sauvegardée, on la détruit directement
+                    row.remove();
+                }
+                checkMinimumLines();
             });
-        });
+        }
 
+        // Sécurité visuelle : Empêcher de cacher la seule ligne restante
+        function checkMinimumLines() {
+            const visibleRows = Array.from(document.querySelectorAll('.item-row')).filter(row => row.style.display !== 'none');
+            visibleRows.forEach(row => {
+                const btn = row.querySelector('.remove-item-btn');
+                if (visibleRows.length === 1) {
+                    btn.style.visibility = 'hidden';
+                } else {
+                    btn.style.visibility = 'visible';
+                }
+            });
+        }
+
+        // Attacher l'écouteur de suppression aux lignes générées au chargement initial
+        document.querySelectorAll('.item-row').forEach(row => {
+            bindRemoveEvent(row);
+        });
+        checkMinimumLines();
+
+        // Événement d'ajout d'une nouvelle ligne d'ingrédient
         addBtn.addEventListener('click', function () {
+            // On prend le premier modèle de ligne existant pour le cloner
             const firstRow = document.querySelector('.item-row');
+            if (!firstRow) return;
+
             const newRow = firstRow.cloneNode(true);
 
-            // Supprimer l'input hidden "id" de CakePHP pour la nouvelle ligne pour éviter d'écraser un article existant
-            const hiddenId = newRow.querySelector('input[type="hidden"]');
-            if(hiddenId) hiddenId.remove();
+            // Nettoyage impératif des éléments d'identification CakePHP de l'ancienne ligne
+            const hiddenId = newRow.querySelector('input[name*="[id]"]');
+            if (hiddenId) hiddenId.remove();
+            
+            const hiddenDelete = newRow.querySelector('.delete-flag');
+            if (hiddenDelete) hiddenDelete.remove();
 
-            // Nettoyage et mise à jour des index de la nouvelle ligne
+            // S'assurer que la nouvelle ligne soit visible (au cas où le modèle copié était masqué)
+            newRow.style.display = '';
+
+            // Mise à jour des attributs "name" et "id" avec le nouvel index
             const inputs = newRow.querySelectorAll('select, input');
             inputs.forEach(input => {
                 input.value = ''; 
+                input.setAttribute('required', 'required'); // Remettre le requis obligatoire
+                
                 const nameAttr = input.getAttribute('name');
                 if (nameAttr) {
-                    // Remplace l'ancien index numérique par le nouveau rowIndex
                     input.setAttribute('name', nameAttr.replace(/\[\d+\]/g, `[${rowIndex}]`));
                 }
                 const idAttr = input.getAttribute('id');
@@ -164,14 +208,12 @@
                 }
             });
 
-            const removeBtn = newRow.querySelector('.remove-item-btn');
-            removeBtn.style.visibility = 'visible';
-            removeBtn.addEventListener('click', function () {
-                newRow.remove();
-            });
-
+            // Lier l'événement de suppression à la nouvelle ligne et l'insérer
+            bindRemoveEvent(newRow);
             tbody.appendChild(newRow);
+            
             rowIndex++;
+            checkMinimumLines();
         });
     });
 </script>

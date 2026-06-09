@@ -17,9 +17,14 @@
                 </div>
                 <div class="header-action-container">
                     <?= $this->Html->link(
-                        __('<i class="fas fa-file-invoice-dollar"></i> Imputer sur vente'), 
+                        __('<i class="fas fa-file-invoice-dollar"></i>'), 
                         ['action' => 'useCredit'], 
-                        ['title' => __('Utiliser un avoir'), 'escape' => false, 'class' => 'button btn-custom-purple']
+                        ['title' => __('Imputer les avoirs sur les commandes'), 'escape' => false, 'class' => 'button btn-custom-purple']
+                    ) ?>
+                    <?= $this->Html->link(
+                        __('<i class="fas fa-upload"></i>'), 
+                        ['action' => 'importCredits'], 
+                        ['title' => __('importer la liste des avoirs'), 'escape' => false, 'class' => 'button btn-custom-purple', 'style' => 'padding-left: 10px;']
                     ) ?>
                 </div>
             </div>

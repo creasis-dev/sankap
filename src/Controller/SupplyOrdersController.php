@@ -29,14 +29,46 @@ class SupplyOrdersController extends AppController
         if ($this->request->is('post')) {
             $data = $this->request->getData();
 
-            // 1. Calcul automatique des totaux financiers côté Backend pour la sécurité
+            // 1. Fusion des doublons d'ingrédients et calcul automatique des totaux financiers
             $totalAmount = 0.00;
+            
             if (!empty($data['supply_order_items'])) {
-                foreach ($data['supply_order_items'] as $key => $item) {
-                    $subtotal = (float)$item['quantity_ordered'] * (float)$item['unit_price'];
-                    $data['supply_order_items'][$key]['subtotal'] = $subtotal;
+                $mergedItems = [];
+
+                foreach ($data['supply_order_items'] as $item) {
+                    $ingredientId = $item['ingredient_id'] ?? null;
+                    
+                    if (empty($ingredientId)) {
+                        continue; // Sécurité si une ligne est vide
+                    }
+
+                    $qty = (float)($item['quantity_ordered'] ?? 0);
+                    $price = (float)($item['unit_price'] ?? 0);
+
+                    if (isset($mergedItems[$ingredientId])) {
+                        // Si l'ingrédient existe déjà, on cumule la quantité
+                        $mergedItems[$ingredientId]['quantity_ordered'] += $qty;
+                        // Optionnel : On peut mettre à jour le prix si le dernier saisi est différent
+                        $mergedItems[$ingredientId]['unit_price'] = $price; 
+                    } else {
+                        // Initialisation de la ligne unique pour cet ingrédient
+                        $mergedItems[$ingredientId] = [
+                            'ingredient_id' => $ingredientId,
+                            'quantity_ordered' => $qty,
+                            'unit_price' => $price
+                        ];
+                    }
+                }
+
+                // Recalcul des sous-totaux et du montant total global sur les lignes fusionnées
+                foreach ($mergedItems as $ingredientId => $item) {
+                    $subtotal = $item['quantity_ordered'] * $item['unit_price'];
+                    $mergedItems[$ingredientId]['subtotal'] = $subtotal;
                     $totalAmount += $subtotal;
                 }
+
+                // On remplace les items d'origine par le tableau réindexé et fusionné
+                $data['supply_order_items'] = array_values($mergedItems);
             }
 
             $discount = (float)($data['discount_value'] ?? 0.00);
@@ -66,7 +98,7 @@ class SupplyOrdersController extends AppController
             }
 
             if ($this->SupplyOrders->save($supplyOrder)) {
-                $this->Flash->success(__('Le bon de commande fournisseur a été créé avec succès.'));
+                $this->Flash->success(__('Le bon de commande fournisseur a été créé avec succès (les articles en doublon ont été fusionnés).'));
                 return $this->redirect(['action' => 'activeOrders']);
             }
             $this->Flash->error(__('Impossible de générer le bon de commande. Veuillez vérifier les données.'));
@@ -155,7 +187,7 @@ class SupplyOrdersController extends AppController
             'SupplyOrders.company_id' => $companyId,
             'SupplyOrders.delivery_status IN' => ['pending', 'partial'],
             'SupplyOrders.deleted_at IS' => null
-        ];
+        ];  
         if (!empty($userAgencyId)) {
             $conditions['SupplyOrders.agency_id'] = $userAgencyId;
         }
@@ -414,14 +446,22 @@ class SupplyOrdersController extends AppController
         if ($this->request->is(['post', 'put', 'patch'])) {
             $data = $this->request->getData();
 
+            // Sécurité : Si l'utilisateur supprime TOUTES les lignes de l'écran
+            if (!isset($data['supply_order_items'])) {
+                $data['supply_order_items'] = [];
+            }
+
             // 2. Recalcul des sous-totaux des lignes et du montant brut global
             $totalAmount = 0.00;
-            if (!empty($data['supply_order_items'])) {
-                foreach ($data['supply_order_items'] as $key => $item) {
-                    $subtotal = (float)$item['quantity_ordered'] * (float)$item['unit_price'];
-                    $data['supply_order_items'][$key]['subtotal'] = $subtotal;
-                    $totalAmount += $subtotal;
+            foreach ($data['supply_order_items'] as $key => $item) {
+                // Si la ligne est marquée pour suppression, on l'ignore dans le calcul des totaux financière
+                if (isset($item['_delete']) && $item['_delete'] === '1') {
+                    continue;
                 }
+                
+                $subtotal = (float)($item['quantity_ordered'] ?? 0) * (float)($item['unit_price'] ?? 0);
+                $data['supply_order_items'][$key]['subtotal'] = $subtotal;
+                $totalAmount += $subtotal;
             }
 
             // 3. Recalcul des balances financières (Remise, Acompte, Reste à payer)
@@ -430,9 +470,11 @@ class SupplyOrdersController extends AppController
             $paid = (float)($data['amount_paid'] ?? 0.00);
             $due = $netAmount - $paid;
 
-            // 4. Injection des données nettoyées dans l'entité
+            // 4. Injection des données nettoyées dans l'entité avec la stratégie de remplacement
             $supplyOrder = $this->SupplyOrders->patchEntity($supplyOrder, $data, [
-                'associated' => ['SupplyOrderItems']
+                'associated' => [
+                    'SupplyOrderItems' => ['saveStrategy' => 'replace']
+                ]
             ]);
 
             $supplyOrder->total_amount = $totalAmount;
@@ -453,7 +495,7 @@ class SupplyOrdersController extends AppController
                 $this->Flash->success(__('Le bon de commande a été mis à jour avec succès.'));
                 return $this->redirect(['action' => 'activeOrders']);
             }
-            $this->Flash->error(__('Impossible de mettre à jour le bon de commande.'));
+            $this->Flash->error(__('Impossible de mettre à jour le bon de commande. Veuillez vérifier les erreurs.'));
         }
 
         // 5. Chargement des tables liées pour les listes déroulantes

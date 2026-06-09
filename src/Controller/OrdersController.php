@@ -755,8 +755,50 @@ class OrdersController extends AppController
             $order->delivered_at = DateTime::now();
         }
 
-        // 6. Application du nouveau statut et sauvegarde
+        // 6. Application du nouveau statut et des indicateurs associés
         $order->status = $targetStatus;
+
+        switch ($targetStatus) {
+            case 0: // Annulé
+                $order->is_new = false;
+                $order->is_accepted = false;
+                $order->is_confirmed = false;
+                $order->is_delivered = false;
+                $order->is_paid = false;
+                break;
+            case 2: // Accepté / Restauré
+                $order->is_new = false;
+                $order->is_accepted = true;
+                $order->is_confirmed = false;
+                $order->is_delivered = false;
+                break;
+            case 3: // Confirmé
+                $order->is_new = false;
+                $order->is_accepted = true;
+                $order->is_confirmed = true;
+                $order->is_delivered = false;
+                break;
+            case 4: // Livré
+                $order->is_new = false;
+                $order->is_accepted = true;
+                $order->is_confirmed = true;
+                $order->is_delivered = true;
+                if ((float)($order->amount_due ?? 0) <= 0) {
+                    $order->is_paid_before = true;
+                    $order->is_paid = true;
+                } else {
+                    $order->is_paid_before = false;
+                    $order->is_paid = false;
+                }
+                break;
+            case 9: // Supprimé
+                $order->is_new = false;
+                $order->is_accepted = false;
+                $order->is_confirmed = false;
+                $order->is_delivered = false;
+                $order->is_paid = false;
+                break;
+        }
 
         if ($this->Orders->save($order)) {
             $successMessages = [

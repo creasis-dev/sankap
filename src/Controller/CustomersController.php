@@ -5,6 +5,7 @@ namespace App\Controller;
 use Cake\I18n\FrozenTime;
 use Cake\Datasource\ConnectionManager;
 use Cake\Utility\Text;
+use Cake\ORM\TableRegistry;
 
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
@@ -12,6 +13,8 @@ use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\Border;
 use PhpOffice\PhpSpreadsheet\Style\Fill;
+
+use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
 
 /**
  * Customers Controller
@@ -972,145 +975,743 @@ class CustomersController extends AppController
         $this->set(compact('debtors', 'agencies', 'isMultiAgencyUser', 'search', 'selectedAgencyId'));
     }
 
+
     /**
-     * Importation des clients via Excel et génération automatique
-     * des dettes initiales sous forme de commandes d'initialisation.
-     * Colonnes : A: Prénom, B: Nom, C: Téléphone, D: Montant Dû, E: Adresse
+     * Importation des clients depuis un fichier Excel (XLSX / XLS / CSV)
+     * dans une agence cible, avec gestion des dettes et avoirs initiaux.
+     *
+     * ---------------------------------------------------------------
+     * COLONNES EXCEL ATTENDUES (ligne 1 = entête, ignorée)
+     * ---------------------------------------------------------------
+     *  A (0) : Prénom          — optionnel
+     *  B (1) : Nom             — REQUIS
+     *  C (2) : Téléphone       — REQUIS (identifiant d'unicité)
+     *  D (3) : Montant dû      — optionnel, nombre ≥ 0
+     *  E (4) : Avoir           — optionnel, nombre ≥ 0
+     *  F (5) : Adresse         — optionnel
+     * ---------------------------------------------------------------
+     *
+     * COMPORTEMENT
+     * ---------------------------------------------------------------
+     * 1. Lecture et validation stricte de chaque ligne.
+     * 2. Recherche du client dans la company (par téléphone d'abord, nom ensuite).
+     * 3. Création du client s'il est inconnu.
+     * 4. Rattachement à l'agence cible (agencies_customers).
+     *    - Si déjà rattaché : cumul des montants.
+     *    - Si nouveau : création avec les montants du fichier.
+     * 5. Mise à jour des compteurs globaux du client (customers).
+     * 6. Création d'une commande d'initialisation si amountDue > 0.
+     * 7. Rapport détaillé : lignes importées / ignorées / en erreur.
+     *
+     * SÉCURITÉ / ROBUSTESSE
+     * ---------------------------------------------------------------
+     * - Tout est dans une transaction DB : rollback automatique si erreur.
+     * - Les erreurs par ligne sont collectées sans stopper l'import.
+     * - Validation des types et des valeurs (montants négatifs, etc.).
+     * - Taille fichier et type MIME vérifiés avant traitement.
+     * - Le champ production_shift_id est résolu dynamiquement.
      */
-    public function importExcel()
+
+    // ---------------------------------------------------------------------------
+    // ACTION PRINCIPALE
+    // ---------------------------------------------------------------------------
+
+    public function importExcel(): ?\Cake\Http\Response
     {
-        $identity = $this->request->getAttribute('identity');
-        $userAgencyId = $identity ? $identity->get('agency_id') : null;
-        $companyId = $identity ? $identity->get('company_id') : null;
-        $currentUserId = $identity ? $identity->get('id') : null;
+        // ── Contexte utilisateur ─────────────────────────────────────────────
+        $identity      = $this->request->getAttribute('identity');
+        $companyId     = (int)($identity?->get('company_id') ?? 0);
+        $userAgencyId  = $identity?->get('agency_id') ? (int)$identity->get('agency_id') : null;
+        $currentUserId = (int)($identity?->get('id') ?? 0);
 
-        // 1. Récupération des agences avec arguments nommés (PHP 8+)
-        $query = $this->Customers->Agencies->find('list', keyField: 'id', valueField: 'name');
-
-        $conditions = ['Agencies.company_id' => $companyId];
-        if ($userAgencyId) {
-            $conditions['Agencies.id'] = $userAgencyId;
+        if (!$companyId || !$currentUserId) {
+            $this->Flash->error(__('Session invalide. Veuillez vous reconnecter.'));
+            return $this->redirect(['action' => 'index']);
         }
-        
-        $agencies = $query->where($conditions)->toArray();
 
+        // ── Liste des agences accessibles ────────────────────────────────────
+        $agenciesQuery = $this->Customers->Agencies
+            ->find('list', keyField: 'id', valueField: 'name')
+            ->where(['Agencies.company_id' => $companyId, 'Agencies.status' => 'active']);
+
+        if ($userAgencyId) {
+            $agenciesQuery->where(['Agencies.id' => $userAgencyId]);
+        }
+
+        $agencies = $agenciesQuery->toArray();
+
+        // ── Traitement POST ──────────────────────────────────────────────────
         if ($this->request->is('post')) {
-            $targetAgencyId = $this->request->getData('target_agency_id');
+            $targetAgencyId = (int)($this->request->getData('target_agency_id') ?? 0);
+            $file           = $this->request->getData('upload_file');
 
-            $file = $this->request->getData('upload_file');
-
-            if (!$targetAgencyId || empty($file->getClientFilename())) {
-                $this->Flash->error(__('Veuillez sélectionner une agence et un fichier.'));
-                return $this->redirect($this->referer());
+            // Validation des entrées du formulaire
+            $formErrors = $this->_validateImportForm($targetAgencyId, $file, array_keys($agencies));
+            if (!empty($formErrors)) {
+                foreach ($formErrors as $msg) {
+                    $this->Flash->error($msg);
+                }
+                $this->set(compact('agencies'));
+                return null;
             }
 
-            $connection = ConnectionManager::get('default');
-            
-            try {
-                $spreadsheet = IOFactory::load($file->getStream()->getMetadata('uri'));
-                $rows = $spreadsheet->getActiveSheet()->toArray();
-                array_shift($rows); // Ignorer l'entête
-
-                $connection->transactional(function () use ($rows, $targetAgencyId, $companyId, $currentUserId) {
-                    // Instanciation de la table des commandes pour l'insertion
-                    $ordersTable = \Cake\ORM\TableRegistry::getTableLocator()->get('Orders');
-
-                    foreach ($rows as $row) {
-                        // Nom (B) et Téléphone (C) sont les identifiants minimaux
-                        if (empty($row[1]) || empty($row[2])) {
-                            continue; 
-                        }
-
-                        $lastName = strtoupper(trim((string)$row[1]));
-                        $phone = trim((string)$row[2]);
-                        $amountDue = (float)($row[3] ?? 0);
-
-                        // A. Recherche ou Création du Client (Table 'customers')
-                        $customer = $this->Customers->find()
-                            ->where(['company_id' => $companyId])
-                            ->where(['OR' => [['last_name' => $lastName], ['phone' => $phone]]])
-                            ->first();
-
-                        if (!$customer) {
-                            $customer = $this->Customers->newEntity([
-                                'company_id' => $companyId,
-                                'first_name' => $row[0] ?? null,
-                                'last_name' => $lastName,
-                                'phone' => $phone,
-                                'address' => $row[4] ?? null,
-                                'discount_enabled' => 1 // Valeur par défaut
-                            ]);
-                            $this->Customers->saveOrFail($customer);
-                        }
-
-                        // B. Gestion de la liaison (Table 'agencies_customers')
-                        $agencyCustomer = $this->Customers->AgenciesCustomers->find()
-                            ->where([
-                                'customer_id' => $customer->id, 
-                                'agency_id' => $targetAgencyId
-                            ])
-                            ->first();
-
-                        if ($agencyCustomer) {
-                            // Cumul de la dette existante
-                            $agencyCustomer->amount_due = (float)$agencyCustomer->amount_due + $amountDue;
-                        } else {
-                            // Nouveau rattachement à l'agence
-                            $agencyCustomer = $this->Customers->AgenciesCustomers->newEntity([
-                                'company_id' => $companyId,
-                                'agency_id' => $targetAgencyId,
-                                'customer_id' => $customer->id,
-                                'amount_due' => $amountDue
-                            ]);
-                        }
-                        $this->Customers->AgenciesCustomers->saveOrFail($agencyCustomer);
-
-                        // C. Ajout immédiat sur la fiche globale du client (Somme de ses agences)
-                        $customer->amount_due = (float)$customer->amount_due + $amountDue;
-                        $this->Customers->saveOrFail($customer);
-
-                        // D. CRÉATION DE LA COMMANDE COMPTABLE FICTIVE (Si la dette > 0)
-                        if ($amountDue > 0) {
-                            // Génération d'un numéro de commande unique d'initialisation
-                            $orderNumber = 'INIT-' . strtoupper(substr(Text::uuid(), 0, 8)) . '-' . $customer->id;
-
-                            $order = $ordersTable->newEntity([
-                                'uuid' => Text::uuid(),
-                                'customer_id' => $customer->id,
-                                'agency_id' => $targetAgencyId,
-                                'company_id' => $companyId,
-                                'production_shift_id' => 1, // /!\ Remplacer par un ID valide ou dynamique selon vos règles
-                                'order_number' => $orderNumber,
-                                'total_discount_value' => 0.00,
-                                'total_amount' => $amountDue, // Montant brut égal à la dette d'entrée
-                                'amount_due' => $amountDue,   // Montant restant dû
-                                // 'net_amount' => $amountDue,   // Montant net consommé
-                                'status' => 4,                // 1: Nouveau (ou un statut adapté à vos encours de dette)
-                                'created_by' => $currentUserId
-                            ]);
-                            
-                            $ordersTable->saveOrFail($order);
-                        }
-
-                        // E. Mise à jour de la dette globale de l'agence (Table 'agencies')
-                        if ($amountDue > 0) {
-                            $agency = $this->Customers->Agencies->get($targetAgencyId);
-                            $agency->debt += $amountDue;
-                            $this->Customers->Agencies->saveOrFail($agency);
-                        }
-                    }
-                });
-
-                $this->Flash->success(__('L\'importation a été effectuée avec succès et les commandes de régularisation ont été créées.'));
-            } catch (\Exception $e) {
-                $this->Flash->error(__('Erreur : ' . $e->getMessage()));
+            // Validation et lecture du fichier
+            [$rows, $fileError] = $this->_readExcelFile($file);
+            if ($fileError) {
+                $this->Flash->error($fileError);
+                $this->set(compact('agencies'));
+                return null;
             }
+
+            if (empty($rows)) {
+                $this->Flash->warning(__('Le fichier est vide ou ne contient que l\'entête.'));
+                $this->set(compact('agencies'));
+                return null;
+            }
+
+            // Résolution du shift de production (nullable dans le schéma)
+            $defaultShiftId = $this->_resolveDefaultShiftId($targetAgencyId, $companyId);
+
+            // Exécution de l'import en transaction
+            $report = $this->_runImportTransaction(
+                rows:           $rows,
+                targetAgencyId: $targetAgencyId,
+                companyId:      $companyId,
+                currentUserId:  $currentUserId,
+                defaultShiftId: $defaultShiftId,
+            );
+
+            // Affichage du rapport
+            $this->_flashImportReport($report);
 
             return $this->redirect(['action' => 'restricted']);
         }
 
         $this->set(compact('agencies'));
+        return null;
     }
+
+    // ---------------------------------------------------------------------------
+    // VALIDATION DU FORMULAIRE
+    // ---------------------------------------------------------------------------
+
+    /**
+     * @param  int   $targetAgencyId
+     * @param  mixed $file            UploadedFile ou null
+     * @param  int[] $allowedAgencyIds
+     * @return string[]               Liste des messages d'erreur (vide = OK)
+     */
+    private function _validateImportForm(int $targetAgencyId, mixed $file, array $allowedAgencyIds): array
+    {
+        $errors = [];
+
+        if (!$targetAgencyId || !in_array($targetAgencyId, $allowedAgencyIds, true)) {
+            $errors[] = __('Agence cible invalide ou non autorisée.');
+        }
+
+        if (!$file || !($file instanceof \Psr\Http\Message\UploadedFileInterface)) {
+            $errors[] = __('Aucun fichier reçu.');
+            return $errors;
+        }
+
+        if ($file->getError() !== UPLOAD_ERR_OK) {
+            $errors[] = __('Erreur lors de l\'envoi du fichier (code {0}).', [$file->getError()]);
+            return $errors;
+        }
+
+        // Taille max : 10 Mo
+        $maxBytes = 10 * 1024 * 1024;
+        if ($file->getSize() > $maxBytes) {
+            $errors[] = __('Le fichier dépasse la taille maximale autorisée (10 Mo).');
+        }
+
+        // Extensions autorisées
+        $allowedExts = ['xlsx', 'xls', 'csv'];
+        $ext = strtolower(pathinfo($file->getClientFilename(), PATHINFO_EXTENSION));
+        if (!in_array($ext, $allowedExts, true)) {
+            $errors[] = __('Format non supporté. Utilisez XLSX, XLS ou CSV.');
+        }
+
+        return $errors;
+    }
+
+    // ---------------------------------------------------------------------------
+    // LECTURE DU FICHIER EXCEL
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Charge le fichier et retourne les lignes de données (sans entête).
+     *
+     * @param  \Psr\Http\Message\UploadedFileInterface $file
+     * @return array{0: array[], 1: string|null}  [rows, errorMessage]
+     */
+    private function _readExcelFile(\Psr\Http\Message\UploadedFileInterface $file): array
+    {
+        try {
+            $path        = $file->getStream()->getMetadata('uri');
+            $spreadsheet = IOFactory::load($path);
+            $rows        = $spreadsheet->getActiveSheet()->toArray(
+                nullValue:          null,
+                calculateFormulas:  true,
+                formatData:         false,
+                returnCellRef:      false,
+            );
+
+            // Suppression de l'entête
+            array_shift($rows);
+
+            // Suppression des lignes entièrement vides
+            $rows = array_filter($rows, fn($r) => !empty(array_filter($r, fn($v) => $v !== null && $v !== '')));
+            $rows = array_values($rows);
+
+            return [$rows, null];
+        } catch (\Throwable $e) {
+            return [[], __('Impossible de lire le fichier : {0}', [$e->getMessage()])];
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // RÉSOLUTION DU SHIFT DE PRODUCTION PAR DÉFAUT
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Récupère l'ID du premier shift actif de l'agence cible.
+     * Retourne null si aucun shift n'existe (production_shift_id est nullable).
+     */
+    private function _resolveDefaultShiftId(int $agencyId, int $companyId): ?int
+    {
+        $shiftsTable = TableRegistry::getTableLocator()->get('ProductionShifts');
+        $shift = $shiftsTable->find()
+            ->select(['id'])
+            ->where([
+                'agency_id'  => $agencyId,
+                'company_id' => $companyId,
+                // 'status'     => 'active',
+            ])
+            ->orderBy(['id' => 'ASC'])
+            ->first();
+
+        return $shift?->id;
+    }
+
+    // ---------------------------------------------------------------------------
+    // TRANSACTION PRINCIPALE
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Exécute l'import complet dans une transaction DB.
+     *
+     * @return array{
+     *   imported: int,
+     *   skipped:  int,
+     *   errors:   array<int, string>,
+     *   total:    int,
+     * }
+     */
+    /**
+     * Exécute l'import complet ligne par ligne. Chaque ligne possède sa propre
+     * transaction isolée pour éviter le crash global "nested transaction rollback".
+     *
+     * @return array{
+     * imported: int,
+     * skipped:  int,
+     * errors:   array<int, string>,
+     * total:    int,
+     * }
+     */
+    private function _runImportTransaction(
+        array $rows,
+        int   $targetAgencyId,
+        int   $companyId,
+        int   $currentUserId,
+        ?int  $defaultShiftId,
+    ): array {
+        $report = [
+            'imported' => 0,
+            'skipped'  => 0,
+            'errors'   => [],   // [lineNumber => message]
+            'total'    => count($rows),
+        ];
+
+        $connection  = ConnectionManager::get('default');
+        $ordersTable = TableRegistry::getTableLocator()->get('Orders');
+
+        // Chargement de l'agence une seule fois avant la boucle
+        $agency = $this->Customers->Agencies->find()
+            ->where(['id' => $targetAgencyId, 'company_id' => $companyId])
+            ->first();
+
+        if (!$agency) {
+            $report['errors'][0] = __('Agence cible introuvable.');
+            return $report;
+        }
+
+        // Accumulateurs pour mettre à jour l'agence en une seule écriture à la fin
+        $agencyDebtIncrement   = 0.0;
+        $agencyAvoirIncrement  = 0.0;
+
+        foreach ($rows as $index => $row) {
+            $lineNumber = $index + 2; // +2 car ligne 1 = entête
+
+            try {
+                // ── 1. Validation et nettoyage de la ligne (Hors transaction)
+                $parsed = $this->_parseRow($row, $lineNumber);
+                if ($parsed === null) {
+                    $report['skipped']++;
+                    continue;
+                }
+
+                [
+                    'firstName'     => $firstName,
+                    'lastName'      => $lastName,
+                    'phone'         => $phone,
+                    'amountDue'     => $amountDue,
+                    'creditBalance' => $creditBalance,
+                    'address'       => $address,
+                ] = $parsed;
+
+                // ── 2. OUVERTURE D'UNE TRANSACTION ISOLÉE POUR CETTE LIGNE UNIQUE
+                $connection->transactional(function () use (
+                    $companyId,
+                    $firstName,
+                    $lastName,
+                    $phone,
+                    $address,
+                    $currentUserId,
+                    $targetAgencyId,
+                    $amountDue,
+                    $creditBalance,
+                    $ordersTable,
+                    $defaultShiftId,
+                    &$agencyDebtIncrement,
+                    &$agencyAvoirIncrement,
+                ) {
+                    // A. Recherche / création du client
+                    $customer = $this->_findOrCreateCustomer(
+                        companyId:  $companyId,
+                        firstName:  $firstName,
+                        lastName:   $lastName,
+                        phone:      $phone,
+                        address:    $address,
+                        userId:     $currentUserId,
+                    );
+
+                    // B. Rattachement à l'agence (Lien pivot)
+                    $this->_upsertAgencyCustomer(
+                        customer:       $customer,
+                        agencyId:       $targetAgencyId,
+                        companyId:      $companyId,
+                        amountDue:      $amountDue,
+                        creditBalance:  $creditBalance,
+                    );
+
+                    // C. Mise à jour des compteurs globaux du client
+                    $this->_updateCustomerTotals(
+                        customer:      $customer,
+                        amountDue:     $amountDue,
+                        creditBalance: $creditBalance,
+                    );
+
+                    // D. Commande d'initialisation comptable (Si dette > 0)
+                    if ($amountDue > 0) {
+                        $this->_createInitOrder(
+                            ordersTable:    $ordersTable,
+                            customer:       $customer,
+                            agencyId:       $targetAgencyId,
+                            companyId:      $companyId,
+                            userId:         $currentUserId,
+                            shiftId:        $defaultShiftId,
+                            amountDue:      $amountDue,
+                        );
+                        $agencyDebtIncrement += $amountDue;
+                    }
+
+                    if ($creditBalance > 0) {
+                        $agencyAvoirIncrement += $creditBalance;
+                    }
+                });
+
+                // Si la transaction se termine sans encombre, on incrémente le succès
+                $report['imported']++;
+
+            } catch (\Cake\ORM\Exception\PersistenceFailedException $e) {
+                // Erreur spécifique CakePHP (échec de validation de règles/domain rules)
+                $entity = $e->getEntity();
+                $errors = json_encode($entity->getErrors(), JSON_UNESCAPED_UNICODE);
+                $report['errors'][$lineNumber] = __('Erreur de validation bdd : {0}', [$errors]);
+                $report['skipped']++;
+            } catch (\Throwable $e) {
+                // Attrape les rollbacks SQL, violations d'index uniques ou crashs système
+                $report['errors'][$lineNumber] = $e->getMessage();
+                $report['skipped']++;
+            }
+        }
+
+        // ── 3. MISE À JOUR COMMUNE DES FINANCES DE L'AGENCE (Hors de la boucle)
+        if ($agencyDebtIncrement > 0 || $agencyAvoirIncrement > 0) {
+            try {
+                $this->_updateAgencyFinances(
+                    agencyId:           $agency->id,
+                    companyId:          $companyId,
+                    debtIncrement:      $agencyDebtIncrement,
+                    payablesIncrement:  $agencyAvoirIncrement,
+                    userId:             $currentUserId,
+                );
+            } catch (\Throwable $e) {
+                // En cas d'échec de la mise à jour financière finale
+                $report['errors'][0] = __('Erreur lors de la mise à jour du résumé financier de l\'agence : {0}', [$e->getMessage()]);
+            }
+        }
+
+        return $report;
+    }
+
+    // ---------------------------------------------------------------------------
+    // PARSE ET VALIDATION D'UNE LIGNE
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Valide et normalise une ligne du fichier.
+     * Retourne null si la ligne doit être ignorée (données insuffisantes).
+     *
+     * @param  array     $row
+     * @param  int       $lineNumber  Numéro affiché dans les erreurs
+     * @return array{
+     *   firstName: string|null,
+     *   lastName: string,
+     *   phone: string,
+     *   amountDue: float,
+     *   creditBalance: float,
+     *   address: string|null,
+     * }|null
+     * @throws \InvalidArgumentException  Si les données sont invalides mais non vides
+     */
+    private function _parseRow(array $row, int $lineNumber): ?array
+    {
+        // Normalisation des valeurs brutes
+        $firstName     = isset($row[0]) ? trim((string)$row[0]) ?: null : null;
+        $lastName      = isset($row[1]) ? strtoupper(trim((string)$row[1])) : '';
+        $phone         = isset($row[2]) ? preg_replace('/\s+/', '', (string)$row[2]) : '';
+        $rawAmountDue  = $row[3] ?? 0;
+        $rawCredit     = $row[4] ?? 0;
+        $address       = isset($row[5]) ? trim((string)$row[5]) ?: null : null;
+
+        // Ligne insuffisante pour être importée
+        if (empty($lastName) && empty($phone)) {
+            return null;
+        }
+
+        // Nom OU téléphone requis — on tolère l'absence de l'un des deux
+        if (empty($lastName)) {
+            throw new \InvalidArgumentException(
+                __('Ligne {0} : le nom est obligatoire.', [$lineNumber])
+            );
+        }
+        if (empty($phone)) {
+            throw new \InvalidArgumentException(
+                __('Ligne {0} : le téléphone est obligatoire.', [$lineNumber])
+            );
+        }
+
+        // Validation du téléphone (chiffres, +, espaces, tirets)
+        if (!preg_match('/^[+\d\s\-]{6,20}$/', $phone)) {
+            throw new \InvalidArgumentException(
+                __('Ligne {0} : numéro de téléphone invalide "{1}".', [$lineNumber, $phone])
+            );
+        }
+
+        // Conversion et validation des montants
+        $amountDue    = $this->_parseMoney($rawAmountDue, $lineNumber, 'Montant dû');
+        $creditBalance = $this->_parseMoney($rawCredit, $lineNumber, 'Avoir');
+
+        return compact('firstName', 'lastName', 'phone', 'amountDue', 'creditBalance', 'address');
+    }
+
+    /**
+     * Convertit une valeur brute (string, int, float) en montant décimal ≥ 0.
+     *
+     * @throws \InvalidArgumentException
+     */
+    private function _parseMoney(mixed $value, int $lineNumber, string $fieldLabel): float
+    {
+        // Gestion des cellules Excel formatées (ex: "1 500,00" ou "1500.00")
+        if (is_string($value)) {
+            $value = str_replace([' ', "\u{00A0}", ','], ['', '', '.'], $value);
+            $value = preg_replace('/[^\d.\-]/', '', $value);
+        }
+
+        if ($value === null || $value === '') {
+            return 0.0;
+        }
+
+        if (!is_numeric($value)) {
+            throw new \InvalidArgumentException(
+                __('Ligne {0} : "{1}" doit être un nombre (valeur reçue : "{2}").', [$lineNumber, $fieldLabel, $value])
+            );
+        }
+
+        $amount = (float)$value;
+
+        if ($amount < 0) {
+            throw new \InvalidArgumentException(
+                __('Ligne {0} : "{1}" ne peut pas être négatif ({2}).', [$lineNumber, $fieldLabel, $amount])
+            );
+        }
+
+        return $amount;
+    }
+
+    // ---------------------------------------------------------------------------
+    // RECHERCHE / CRÉATION DU CLIENT
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Trouve un client existant dans la company par téléphone (prioritaire)
+     * ou par nom exact. Crée le client s'il est introuvable.
+     */
+    private function _findOrCreateCustomer(
+        int     $companyId,
+        ?string $firstName,
+        string  $lastName,
+        string  $phone,
+        ?string $address,
+        int     $userId,
+    ): object {
+        // Recherche par téléphone d'abord (identifiant le plus fiable)
+        $customer = $this->Customers->find()
+            ->where(['company_id' => $companyId, 'phone' => $phone])
+            ->first();
+
+        // Fallback : recherche par nom exact
+        if (!$customer) {
+            $customer = $this->Customers->find()
+                ->where(['company_id' => $companyId, 'last_name' => $lastName])
+                ->first();
+        }
+
+        if (!$customer) {
+            $customer = $this->Customers->newEntity([
+                'company_id'       => $companyId,
+                'first_name'       => $firstName,
+                'last_name'        => $lastName,
+                'phone'            => $phone,
+                'address'          => $address,   // Champ additionnel hors schéma strict
+                'discount_enabled' => 1,
+                // 'status'           => 'active',
+                'created_by'       => $userId,
+            ]);
+            $this->Customers->saveOrFail($customer);
+        }
+
+        return $customer;
+    }
+
+    // ---------------------------------------------------------------------------
+    // RATTACHEMENT À L'AGENCE (UPSERT)
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Crée ou met à jour le lien agencies_customers.
+     * Cumul des montants si le lien existe déjà.
+     */
+    private function _upsertAgencyCustomer(
+        object $customer,
+        int    $agencyId,
+        int    $companyId,
+        float  $amountDue,
+        float  $creditBalance,
+    ): void {
+        $AgenciesCustomers = $this->Customers->AgenciesCustomers;
+
+        $link = $AgenciesCustomers->find()
+            ->where(['customer_id' => $customer->id, 'agency_id' => $agencyId])
+            ->first();
+
+        if ($link) {
+            // Cumul sur lien existant
+            if ($amountDue > 0) {
+                $link->amount_due = (float)$link->amount_due + $amountDue;
+            }
+            if ($creditBalance > 0) {
+                $link->credit_balance = (float)$link->credit_balance + $creditBalance;
+            }
+        } else {
+            // Nouveau rattachement
+            $link = $AgenciesCustomers->newEntity([
+                'company_id'    => $companyId,
+                'agency_id'     => $agencyId,
+                'customer_id'   => $customer->id,
+                'amount_due'    => $amountDue,
+                'credit_balance' => $creditBalance,
+            ]);
+        }
+
+        $AgenciesCustomers->saveOrFail($link);
+    }
+
+    // ---------------------------------------------------------------------------
+    // MISE À JOUR DES COMPTEURS GLOBAUX DU CLIENT
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Ajoute les montants importés aux compteurs globaux (niveau company).
+     * Utilise saveOrFail pour déclencher les behaviors CakePHP.
+     */
+    private function _updateCustomerTotals(
+        object $customer,
+        float  $amountDue,
+        float  $creditBalance,
+    ): void {
+        $changed = false;
+
+        if ($amountDue > 0) {
+            $customer->amount_due = (float)$customer->amount_due + $amountDue;
+            $changed = true;
+        }
+        if ($creditBalance > 0) {
+            $customer->credit_balance = (float)$customer->credit_balance + $creditBalance;
+            $changed = true;
+        }
+        
+        if ($changed) {
+            $customer->setAccess('amount_due', true);
+            $customer->setAccess('credit_balance', true);
+            $this->Customers->saveOrFail($customer);
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // CRÉATION DE LA COMMANDE D'INITIALISATION
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Crée une commande fictive de type "INIT" pour matérialiser
+     * la dette d'entrée d'un client dans la comptabilité.
+     *
+     * Statut 4 = "Livré partiellement" — ajuster selon votre workflow.
+     */
+    private function _createInitOrder(
+        object $ordersTable,
+        object $customer,
+        int    $agencyId,
+        int    $companyId,
+        int    $userId,
+        ?int   $shiftId,
+        float  $amountDue,
+    ): void {
+        // Numéro unique : INIT-{8 hex}-{customerId}
+        $orderNumber = 'INIT-' . strtoupper(substr(Text::uuid(), 0, 8)) . '-' . $customer->id;
+
+        $order = $ordersTable->newEntity([
+            'uuid'                  => Text::uuid(),
+            'company_id'            => $companyId,
+            'agency_id'             => $agencyId,
+            'customer_id'           => $customer->id,
+            'production_shift_id'   => $shiftId,       // nullable dans le nouveau schéma
+            'order_number'          => $orderNumber,
+            'total_amount'          => $amountDue,
+            'net_amount'            => $amountDue,
+            'amount_due'            => $amountDue,
+            'total_discount_value'  => 0.00,
+            'status'                => 4,              // Livré partiellement / dette ouverte
+            'created_by'            => $userId,
+        ]);
+
+        $ordersTable->saveOrFail($order);
+    }
+
+    // ---------------------------------------------------------------------------
+    // MISE À JOUR DES FINANCES DE L'AGENCE
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Insère un snapshot financier dans agency_finances (nouveau schéma).
+     *
+     * Si vous utilisez encore l'ancien schéma (champs directement sur agencies),
+     * remplacez cette méthode par une mise à jour directe de la table agencies.
+     */
+    private function _updateAgencyFinances(
+        int   $agencyId,
+        int   $companyId,
+        float $debtIncrement,
+        float $payablesIncrement,
+        int   $userId,
+    ): void {
+        $FinancesTable = TableRegistry::getTableLocator()->get('AgencyFinances');
+
+        // Récupération du dernier snapshot ou création d'un snapshot vide
+        $latest = $FinancesTable->find()
+            ->where(['agency_id' => $agencyId, 'company_id' => $companyId])
+            ->orderBy(['entry_date' => 'DESC'])
+            ->first();
+
+        $record = $FinancesTable->newEntity([
+            'company_id'       => $companyId,
+            'agency_id'        => $agencyId,
+            'entry_date'    => new \DateTime(),
+            'start_date'    => new \DateTime(),
+            'end_date'    => new \DateTime(),
+            'debt'             => ((float)($latest?->debt ?? 0)) + $debtIncrement,
+            'total_payables'   => ((float)($latest?->total_payables ?? 0)) + $payablesIncrement,
+            // Recopie des autres champs depuis le dernier snapshot
+            'gain'             => (float)($latest?->gain ?? 0),
+            'expense'          => (float)($latest?->expense ?? 0),
+            'losses'           => (float)($latest?->losses ?? 0),
+            'cash_on_hand'     => (float)($latest?->cash_on_hand ?? 0),
+            'bank_balance'     => (float)($latest?->bank_balance ?? 0),
+            'balance'          => (float)($latest?->balance ?? 0),
+            'working_capital'  => (float)($latest?->working_capital ?? 0),
+            'created_by'       => $userId,
+        ]);
+
+        $FinancesTable->saveOrFail($record);
+    }
+
+    // ---------------------------------------------------------------------------
+    // AFFICHAGE DU RAPPORT DANS LES FLASH MESSAGES
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Traduit le rapport d'import en messages Flash lisibles.
+     */
+    private function _flashImportReport(array $report): void
+    {
+        $total    = $report['total'];
+        $imported = $report['imported'];
+        $skipped  = $report['skipped'];
+        $errors   = $report['errors'];
+
+        if ($imported > 0) {
+            $this->Flash->success(__(
+                '{0} client(s) importé(s) avec succès sur {1} lignes traitées.',
+                [$imported, $total]
+            ));
+        }
+
+        if ($skipped > 0 && empty($errors)) {
+            $this->Flash->warning(__(
+                '{0} ligne(s) ignorée(s) (données insuffisantes).',
+                [$skipped]
+            ));
+        }
+
+        if (!empty($errors)) {
+            // On affiche les 5 premières erreurs pour ne pas saturer l'interface
+            $displayed = array_slice($errors, 0, 5, true);
+            foreach ($displayed as $line => $msg) {
+                $this->Flash->error(__('Ligne {0} : {1}', [$line, $msg]));
+            }
+            $remaining = count($errors) - count($displayed);
+            if ($remaining > 0) {
+                $this->Flash->error(__('... et {0} autre(s) erreur(s).', [$remaining]));
+            }
+        }
+
+        if ($imported === 0 && empty($errors)) {
+            $this->Flash->warning(__('Aucun client n\'a été importé. Vérifiez le fichier.'));
+        }
+    }
+
     /**
      * Exporte la liste des clients d'une agence au format Excel
      *

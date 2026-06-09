@@ -209,4 +209,155 @@ class CreditsController extends AppController
 
         return $this->redirect(['action' => 'index']);
     }
+
+
+
+    /**
+     * Importation des clients via Excel et génération automatique
+     * des avoirs initiales sous forme de commandes d'initialisation.
+     * Colonnes : A: Prénom, B: Nom, C: Téléphone, D: Avoirs,
+     */
+    public function importCredits()
+    {
+        $identity = $this->request->getAttribute('identity');
+        $userAgencyId = $identity ? $identity->get('agency_id') : null;
+        $companyId = $identity ? $identity->get('company_id') : null;
+        $currentUserId = $identity ? $identity->get('id') : null;
+
+        // 1. Récupération des agences avec arguments nommés (PHP 8+)
+        $query = $this->Credits->Agencies->find('list', keyField: 'id', valueField: 'name');
+
+        $conditions = ['Agencies.company_id' => $companyId];
+        if ($userAgencyId) {
+            $conditions['Agencies.id'] = $userAgencyId;
+        }
+        
+        $agencies = $query->where($conditions)->toArray();
+
+        if ($this->request->is('post')) {
+            $targetAgencyId = $this->request->getData('target_agency_id');
+
+            $file = $this->request->getData('upload_file');
+
+            if (!$targetAgencyId || empty($file->getClientFilename())) {
+                $this->Flash->error(__('Veuillez sélectionner une agence et un fichier.'));
+                return $this->redirect($this->referer());
+            }
+
+            $connection = ConnectionManager::get('default');
+            
+            try {
+                $spreadsheet = IOFactory::load($file->getStream()->getMetadata('uri'));
+                $rows = $spreadsheet->getActiveSheet()->toArray();
+                array_shift($rows); // Ignorer l'entête
+
+                $connection->transactional(function () use ($rows, $targetAgencyId, $companyId, $currentUserId) {
+                    // Instanciation de la table des commandes pour l'insertion
+                    $ordersTable = \Cake\ORM\TableRegistry::getTableLocator()->get('Orders');
+
+                    foreach ($rows as $row) {
+                        // Nom (B) et Téléphone (C) sont les identifiants minimaux
+                        if (empty($row[1]) || empty($row[2])) {
+                            continue; 
+                        }
+
+                        $lastName = strtoupper(trim((string)$row[1]));
+                        $phone = trim((string)$row[2]);
+                        $creditBalance = (float)($row[3] ?? 0);
+
+                        // A. Recherche ou Création du Client (Table 'customers')
+                        $customer = $this->Customers->find()
+                            ->where(['company_id' => $companyId])
+                            ->where(['OR' => [['last_name' => $lastName], ['phone' => $phone]]])
+                            ->first();
+
+                        if (!$customer) {
+                            $customer = $this->Credits->Customers->newEntity([
+                                'company_id' => $companyId,
+                                'first_name' => $row[0] ?? null,
+                                'last_name' => $lastName,
+                                'phone' => $phone,
+                                'address' => $row[4] ?? null,
+                                'discount_enabled' => 1 // Valeur par défaut
+                            ]);
+                            $this->Customers->saveOrFail($customer);
+                        }
+
+                        // B. Gestion de la liaison (Table 'agencies_customers')
+                        $agencyCustomer = $this->fetchTable('AgenciesCustomers')->find()
+                            ->where([
+                                'customer_id' => $customer->id, 
+                                'agency_id' => $targetAgencyId
+                            ])
+                            ->first();
+
+                        if ($agencyCustomer) {
+                            // Cumul de la dette existante
+                            $agencyCustomer->amount_due = (float)$agencyCustomer->amount_due + $amountDue;
+                        } else {
+                            // Nouveau rattachement à l'agence
+                            $agencyCustomer = $this->fetchTable('AgenciesCustomers')->newEntity([
+                                'company_id' => $companyId,
+                                'agency_id' => $targetAgencyId,
+                                'customer_id' => $customer->id,
+                                'amount_due' => $amountDue,
+                                'credit_balance' => $creditBalance,
+                            ]);
+                        }
+                        $this->fetchTable('AgenciesCustomers')->saveOrFail($agencyCustomer);
+
+                        // C. Ajout immédiat sur la fiche globale du client (Somme de ses agences)
+                        $customer->amount_due = (float)$customer->amount_due + $amountDue;
+                        $customer->credit_balance = (float)$customer->credit_balance + $creditBalance;
+                        $this->Customers->saveOrFail($customer);
+
+                        // D. CRÉATION DE LA COMMANDE COMPTABLE FICTIVE (Si la dette > 0)
+                        if ($amountDue > 0) {
+                            // Génération d'un numéro de commande unique d'initialisation
+                            $orderNumber = 'INIT-' . strtoupper(substr(Text::uuid(), 0, 8)) . '-' . $customer->id;
+
+                            $order = $ordersTable->newEntity([
+                                'uuid' => Text::uuid(),
+                                'customer_id' => $customer->id,
+                                'agency_id' => $targetAgencyId,
+                                'company_id' => $companyId,
+                                'production_shift_id' => 1, // /!\ Remplacer par un ID valide ou dynamique selon vos règles
+                                'order_number' => $orderNumber,
+                                'total_discount_value' => 0.00,
+                                'total_amount' => $amountDue, // Montant brut égal à la dette d'entrée
+                                'amount_due' => $amountDue,   // Montant restant dû
+                                // 'net_amount' => $amountDue,   // Montant net consommé
+                                'status' => 4,                // 1: Nouveau (ou un statut adapté à vos encours de dette)
+                                'created_by' => $currentUserId
+                            ]);
+                            
+                            $ordersTable->saveOrFail($order);
+                        }
+
+                        // E. Mise à jour de la dette globale de l'agence (Table 'agencies')
+                        if ($amountDue > 0) {
+                            $agency = $this->Credits->Agencies->get($targetAgencyId);
+                            $agency->debt += $amountDue;
+                            $this->Credits->Agencies->saveOrFail($agency);
+                        }
+
+                        // f. Mise à jour de la dette en avoirs globale de l'agence (Table 'agencies')
+                        if ($creditBalance > 0) {
+                            $agency = $this->Credits->Agencies->get($targetAgencyId);
+                            $agency->total_payables += $creditBalance;
+                            $this->Credits->Agencies->saveOrFail($agency);
+                        }
+                    }
+                });
+
+                $this->Flash->success(__('L\'importation a été effectuée avec succès et les commandes de régularisation ont été créées.'));
+            } catch (\Exception $e) {
+                $this->Flash->error(__('Erreur : ' . $e->getMessage()));
+            }
+
+            return $this->redirect(['action' => 'index']);
+        }
+
+        $this->set(compact('agencies'));
+    }
 }
